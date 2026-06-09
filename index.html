@@ -493,6 +493,9 @@
     <div class="modal-body" id="detailBody"></div>
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeModal('modalDetail')">Fechar</button>
+      <button class="btn btn-ghost" onclick="downloadICS(activeDetailId)" title="Adicionar ao Outlook / Google Calendar / Apple Calendar">
+        📅 Adicionar à agenda
+      </button>
       <button class="btn btn-danger" onclick="deleteRes()">
         <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M1 3h12M5 3V2h4v1M2 3l1 9h8l1-9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
         Excluir
@@ -683,11 +686,40 @@ function setDefaultDate() {
   document.getElementById('fData').min=t;
 }
 function openNewModal() {
+  // Restaura body/footer caso a última abertura tenha terminado em tela de sucesso
+  const body = document.querySelector('#modalNew .modal-body');
+  if (!document.getElementById('fData')) {
+    body.innerHTML = `
+      <div class="fg">
+        <label>Sala</label>
+        <div class="room-picker">
+          <div class="rp-opt tf sel" id="rp-tf" onclick="pickRoom('TFruits')"><div class="rp-dot tf"></div><div class="rp-name">TFruits</div></div>
+          <div class="rp-opt" id="rp-tc" onclick="pickRoom('Tradeconnex')"><div class="rp-dot tc"></div><div class="rp-name">Tradeconnex</div></div>
+        </div>
+      </div>
+      <div class="fg2">
+        <div class="fg"><label for="fData">Data</label><input type="date" id="fData"/></div>
+        <div class="fg"><label for="fNome">Seu nome</label><input type="text" id="fNome" placeholder="Ex: João Silva"/></div>
+      </div>
+      <div class="fg2">
+        <div class="fg"><label for="fIni">Início</label><input type="time" id="fIni" step="900" oninput="checkConflict()"/></div>
+        <div class="fg"><label for="fFim">Término</label><input type="time" id="fFim" step="900" oninput="checkConflict()"/></div>
+      </div>
+      <div class="fg"><label for="fTitulo">Título da reunião</label><input type="text" id="fTitulo" placeholder="Ex: Reunião de alinhamento"/></div>
+      <div class="fg">
+        <label for="fObs">Observações <span style="font-weight:400;color:var(--ink-4)">(opcional)</span></label>
+        <textarea id="fObs" placeholder="Participantes, pauta, equipamentos…"></textarea>
+      </div>
+      <div class="alert alert-err" id="alertConflict">⚠️ <span id="conflictTxt"></span></div>`;
+    document.querySelector('#modalNew .modal-foot').innerHTML = `
+      <button class="btn btn-ghost" onclick="closeModal('modalNew')">Cancelar</button>
+      <button class="btn btn-primary" id="btnSubmit" onclick="submitNew()">Confirmar reserva</button>`;
+    document.querySelector('#modalNew .modal-head .modal-title').textContent = 'Nova reserva';
+  }
   setDefaultDate();
-  ['fIni','fFim','fTitulo','fNome','fObs'].forEach(id=>document.getElementById(id).value='');
-  document.getElementById('alertConflict').classList.remove('show');
-  document.getElementById('btnSubmit').disabled=false;
-  document.getElementById('btnSubmit').textContent='Confirmar reserva';
+  ['fIni','fFim','fTitulo','fNome','fObs'].forEach(id=>{ const el=document.getElementById(id); if(el) el.value=''; });
+  const ac=document.getElementById('alertConflict'); if(ac) ac.classList.remove('show');
+  const bs=document.getElementById('btnSubmit'); if(bs){bs.disabled=false;bs.textContent='Confirmar reserva';}
   pickRoom('TFruits'); openModal('modalNew');
 }
 function openNewAt(date,time) {
@@ -730,15 +762,22 @@ async function submitNew() {
   const btn=document.getElementById('btnSubmit');
   btn.disabled=true; btn.textContent='Salvando…';
   if(!configured()){
-    reservations.push({...payload,id:'demo_'+Date.now()});
-    closeModal('modalNew'); updateCards(); renderView();
+    const newId='demo_'+Date.now();
+    const saved={...payload,id:newId};
+    reservations.push(saved);
+    updateCards(); renderView();
+    showNewSuccess(saved);
     btn.disabled=false; btn.textContent='Confirmar reserva'; return;
   }
   try {
     const r=await fetch(SCRIPT_URL,{method:'POST',body:JSON.stringify({action:'create',...payload})});
     const js=await r.json();
-    if(js.success){ reservations.push({...payload,id:js.id}); closeModal('modalNew'); updateCards(); renderView(); }
-    else alert('Erro ao salvar: '+(js.error||'desconhecido'));
+    if(js.success){
+      const saved={...payload,id:js.id};
+      reservations.push(saved);
+      updateCards(); renderView();
+      showNewSuccess(saved);
+    } else alert('Erro ao salvar: '+(js.error||'desconhecido'));
   } catch { alert('Erro de conexão. Tente novamente.'); }
   btn.disabled=false; btn.textContent='Confirmar reserva';
 }
@@ -771,6 +810,79 @@ async function deleteRes() {
     if(js.success){ reservations=reservations.filter(r=>r.id!==activeDetailId); closeModal('modalDetail'); updateCards(); renderView(); }
     else alert('Erro ao excluir.');
   } catch { alert('Erro de conexão.'); }
+}
+
+/* ── ICS EXPORT ── */
+function generateICS(res) {
+  // converte "2025-06-10" + "09:00" → "20250610T090000"
+  const dt = (dateStr, timeStr) =>
+    dateStr.replace(/-/g,'') + 'T' + timeStr.replace(':','') + '00';
+
+  const uid  = `reserva-${res.id}@reserva-salas`;
+  const now  = new Date().toISOString().replace(/[-:]/g,'').split('.')[0]+'Z';
+  const desc = [
+    `Responsável: ${res.nome}`,
+    res.obs ? `Obs: ${res.obs}` : ''
+  ].filter(Boolean).join('\\n');
+
+  const ics = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Reserva de Salas//PT',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${now}`,
+    `DTSTART;TZID=America/Sao_Paulo:${dt(res.data, res.inicio)}`,
+    `DTEND;TZID=America/Sao_Paulo:${dt(res.data, res.fim)}`,
+    `SUMMARY:${res.titulo} — Sala ${res.sala}`,
+    `DESCRIPTION:${desc}`,
+    `LOCATION:Sala ${res.sala}`,
+    'END:VEVENT',
+    'END:VCALENDAR'
+  ].join('\r\n');
+
+  const blob = new Blob([ics], {type:'text/calendar;charset=utf-8'});
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement('a');
+  a.href     = url;
+  a.download = `reserva-${res.sala.toLowerCase()}-${res.data}.ics`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadICS(id) {
+  const r = reservations.find(x => x.id === id);
+  if (r) generateICS(r);
+}
+
+function showNewSuccess(saved) {
+  // Troca o conteúdo do modal para tela de confirmação
+  document.querySelector('#modalNew .modal-head .modal-title').textContent = '✅ Reserva confirmada!';
+  document.querySelector('#modalNew .modal-body').innerHTML = `
+    <div style="text-align:center;padding:12px 0 4px">
+      <div style="font-size:42px;margin-bottom:14px">🎉</div>
+      <div style="font-weight:700;font-size:16px;margin-bottom:6px">${saved.titulo}</div>
+      <div style="font-size:13.5px;color:var(--ink-3);margin-bottom:4px">
+        Sala ${saved.sala} · ${saved.data.split('-').reverse().join('/')} · ${saved.inicio} – ${saved.fim}
+      </div>
+      <div style="font-size:13px;color:var(--ink-3)">👤 ${saved.nome}</div>
+    </div>
+  `;
+  document.querySelector('#modalNew .modal-foot').innerHTML = `
+    <button class="btn btn-ghost" onclick="closeModal('modalNew');resetNewModal()">Fechar</button>
+    <button class="btn btn-primary" onclick="generateICS(window.__lastSaved);closeModal('modalNew');resetNewModal()">
+      📅 Adicionar à agenda
+    </button>
+  `;
+  window.__lastSaved = saved;
+}
+
+function resetNewModal() {
+  // Restaura o modal de nova reserva ao estado original
+  document.querySelector('#modalNew .modal-head .modal-title').textContent = 'Nova reserva';
+  // O body e footer serão re-populados na próxima abertura por openNewModal()
 }
 
 /* ── GENERIC MODAL ── */
